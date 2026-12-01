@@ -1,4 +1,5 @@
 const params=new URLSearchParams(location.search),requested=params.get('species')||'pineapple',theme=params.get('theme')==='stress'?'stress':'development';
+if(requested==='pineapple')location.replace('https://ananas.watchbio.cn/GeneSearch/GeneSearch.php');
 const root=document.querySelector('#omicsContent'),back=document.querySelector('#speciesBack');back.href=`species.html?species=${encodeURIComponent(requested)}`;
 const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const recordLinks=record=>{const links=[];if(record.url)links.push(`<a href="${esc(record.url)}" target="_blank" rel="noopener noreferrer">NCBI genome record</a>`);if(/^PRJ[A-Z]+\d+$/i.test(record.bioproject||''))links.push(`<a href="https://www.ncbi.nlm.nih.gov/bioproject/${encodeURIComponent(record.bioproject)}" target="_blank" rel="noopener noreferrer">BioProject ${esc(record.bioproject)}</a>`);return links.length?`<div class="record-links">${links.join('')}</div>`:''};
