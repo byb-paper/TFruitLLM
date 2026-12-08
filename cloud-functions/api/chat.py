@@ -107,7 +107,130 @@ def match_genome_resources(text):
     return [GENOME_RESOURCES[index] for index in sorted(selected)]
 
 
-def normalize_answer(body):
+_PUBMED_CACHE = {}
+
+
+def pubmed_query(question):
+    """Build a conservative PubMed query from a supported species and topic."""
+    lowered = question.casefold()
+    species = match_genome_resources(lowered)
+    if not species:
+        return ""
+    scientific_name = species[0][1]
+    topic_groups = (
+        (("炭疽", "anthracnose"), "anthracnose[Title/Abstract] OR Colletotrichum[Title/Abstract]"),
+        (("霜疫", "downy blight"), '"downy blight"[Title/Abstract] OR Peronophythora[Title/Abstract]'),
+        (("白粉", "powdery mildew"), '"powdery mildew"[Title/Abstract]'),
+        (("病害", "疾病", "病原", "disease", "pathogen", "infection"),
+         '"plant disease"[Title/Abstract] OR pathogen[Title/Abstract] OR infection[Title/Abstract] OR anthracnose[Title/Abstract] OR Colletotrichum[Title/Abstract]'),
+        (("胁迫", "stress"), "stress"),
+        (("基因", "gene"), "gene OR transcriptome"),
+        (("代谢", "metabol"), "metabolite OR metabolomics"),
+        (("发育", "成熟", "development", "ripening"),
+         "development OR ripening"),
+    )
+    topic = next(
+        (query for markers, query in topic_groups if any(marker in lowered for marker in markers)),
+        "",
+    )
+    organism = f'"{scientific_name}"[Title/Abstract]'
+    query = f"{organism} AND ({topic})" if topic else organism
+    if any(marker in lowered for marker in ("病害", "疾病", "病原", "disease", "pathogen", "infection")):
+        query += " NOT (human[Title/Abstract] OR mice[Title/Abstract] OR mouse[Title/Abstract] OR rat[Title/Abstract] OR cancer[Title/Abstract] OR inflammatory[Title/Abstract] OR mangiferin[Title])"
+    return query
+
+
+def retrieve_pubmed(question, limit=6):
+    """Retrieve real PubMed titles and identifiers; fail closed on network errors."""
+    query = pubmed_query(question)
+    if not query:
+        return []
+    cache_key = (query, limit)
+    if cache_key in _PUBMED_CACHE:
+        return _PUBMED_CACHE[cache_key]
+    try:
+        disease_question = any(marker in question.casefold() for marker in (
+            "病害", "疾病", "病原", "disease", "pathogen", "infection",
+        ))
+        candidate_limit = max(limit * 4, 20) if disease_question else limit
+        search_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urllib.parse.urlencode({
+            "db": "pubmed", "retmode": "json", "retmax": str(candidate_limit),
+            "sort": "relevance", "term": query,
+        })
+        request = urllib.request.Request(search_url, headers={"User-Agent": "TFruitLLM/1.0 literature retrieval"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            identifiers = json.load(response).get("esearchresult", {}).get("idlist", [])
+        if not identifiers:
+            _PUBMED_CACHE[cache_key] = []
+            return []
+        summary_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?" + urllib.parse.urlencode({
+            "db": "pubmed", "retmode": "json", "id": ",".join(identifiers),
+        })
+        request = urllib.request.Request(summary_url, headers={"User-Agent": "TFruitLLM/1.0 literature retrieval"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            result = json.load(response).get("result", {})
+        references = []
+        disease_title = re.compile(
+            r"disease|pathogen|infect|anthracnose|colletotrichum|fusarium|"
+            r"leaf spot|fruit rot|dieback|mildew|blight|virus|viroid|bacter|"
+            r"cephaleuros|malformation|resistance",
+            re.I,
+        )
+        matched_species = match_genome_resources(question.casefold())
+        species_title_markers = []
+        if matched_species:
+            scientific = matched_species[0][1].casefold()
+            species_title_markers.extend((scientific, scientific.split()[0]))
+            species_title_markers.extend(
+                alias.casefold() for alias in matched_species[0][2]
+                if alias.isascii() and len(alias) >= 4
+            )
+        strong_plant_pathogen = re.compile(
+            r"anthracnose|colletotrichum|lasiodiplodia|cephaleuros|fusarium|"
+            r"peronophythora|phytophthora|xanthomonas|powdery mildew|dieback|blight",
+            re.I,
+        )
+        for pmid in identifiers:
+            item = result.get(pmid) or {}
+            title = re.sub(r"\s+", " ", str(item.get("title", ""))).strip().rstrip(".")
+            if not title:
+                continue
+            if disease_question and not disease_title.search(title):
+                continue
+            if disease_question and not (
+                any(marker in title.casefold() for marker in species_title_markers)
+                or strong_plant_pathogen.search(title)
+            ):
+                continue
+            references.append({
+                "pmid": pmid,
+                "title": title,
+                "year": str(item.get("pubdate", ""))[:4],
+                "journal": str(item.get("fulljournalname", "")).strip(),
+                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            })
+            if len(references) >= limit:
+                break
+        _PUBMED_CACHE[cache_key] = references
+        return references
+    except Exception as error:
+        print("[TFruitLLM] PubMed retrieval unavailable:", error, flush=True)
+        return []
+
+
+def literature_context(references):
+    if not references:
+        return ""
+    lines = ["以下是实时检索到的PubMed题录。只能引用这些题录，不得创造其他文献："]
+    for index, item in enumerate(references, 1):
+        lines.append(
+            f"[R{index}] {item['title']}. {item['journal']} ({item['year']}). "
+            f"PMID {item['pmid']}; {item['url']}"
+        )
+    return "\n".join(lines)
+
+
+def normalize_answer(body, references=None):
     """Remove rigid step labels even when the upstream model ignores style rules."""
     chinese_numbers = {
         "一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
@@ -132,7 +255,16 @@ def normalize_answer(body):
                 ) + ". ",
                 content,
             )
-            message["content"] = re.sub(r"\n{3,}", "\n\n", content).strip()
+            content = re.sub(r"\n{3,}", "\n\n", content).strip()
+            if references and not re.search(r"参考文献|references", content, re.I):
+                bibliography = ["参考文献（PubMed实时检索）："]
+                for index, item in enumerate(references, 1):
+                    bibliography.append(
+                        f"{index}. {item['title']}. {item['journal']} "
+                        f"({item['year']}). PMID: {item['pmid']}. {item['url']}"
+                    )
+                content += "\n\n" + "\n".join(bibliography)
+            message["content"] = content
         return encode_json(data)
     except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         return body
@@ -375,6 +507,8 @@ class handler(BaseHTTPRequestHandler):
                 )
                 return
 
+            pubmed_references = retrieve_pubmed(last_user_text)
+            retrieved_literature = literature_context(pubmed_references)
             payload = encode_json(
                 {
                     "model": "TFruitLLM",
@@ -394,6 +528,11 @@ class handler(BaseHTTPRequestHandler):
                                 "若被问到模型使用哪版基因组，必须明确回答：模型权重未绑定单一"
                                 "基因组组装版本；涉及具体分析时应引用实际采用的 Assembly accession。"
                                 "只陈述有把握的内容；没有可靠来源时不生成具体文献或数据库编号。"
+                                "对于‘主要有哪些’‘列举’等问题，应完整列出4至8个有依据的主要条目，"
+                                "每项用1.、2.、3.编号并简述对象、症状或功能，不要只展开第1项。"
+                                "若提供了实时PubMed题录，应在对应陈述后标注[R1]，并在末尾列出"
+                                "参考文献；题名只能证明研究主题，不能据此虚构具体实验结论。"
+                                + ("\n\n" + retrieved_literature if retrieved_literature else "")
                             ),
                         },
                         *recent_messages,
@@ -403,7 +542,7 @@ class handler(BaseHTTPRequestHandler):
                     ),
                     "max_tokens": min(
                         max(int(request_data.get("max_tokens", 1024)), 64),
-                        512,
+                        1024,
                     ),
                     "stream": False,
                 }
@@ -432,7 +571,7 @@ class handler(BaseHTTPRequestHandler):
                 context=insecure_ssl_context,
                 timeout=180,
             ) as upstream:
-                response_body = normalize_answer(upstream.read())
+                response_body = normalize_answer(upstream.read(), pubmed_references)
                 content_type = upstream.headers.get(
                     "Content-Type",
                     "application/json; charset=utf-8",
