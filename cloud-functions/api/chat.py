@@ -185,11 +185,6 @@ def retrieve_pubmed(question, limit=6):
                 alias.casefold() for alias in matched_species[0][2]
                 if alias.isascii() and len(alias) >= 4
             )
-        strong_plant_pathogen = re.compile(
-            r"anthracnose|colletotrichum|lasiodiplodia|cephaleuros|fusarium|"
-            r"peronophythora|phytophthora|xanthomonas|powdery mildew|dieback|blight",
-            re.I,
-        )
         for pmid in identifiers:
             item = result.get(pmid) or {}
             title = re.sub(r"\s+", " ", str(item.get("title", ""))).strip().rstrip(".")
@@ -197,9 +192,8 @@ def retrieve_pubmed(question, limit=6):
                 continue
             if disease_question and not disease_title.search(title):
                 continue
-            if disease_question and not (
-                any(marker in title.casefold() for marker in species_title_markers)
-                or strong_plant_pathogen.search(title)
+            if disease_question and not any(
+                marker in title.casefold() for marker in species_title_markers
             ):
                 continue
             references.append({
@@ -230,6 +224,25 @@ def literature_context(references):
     return "\n".join(lines)
 
 
+def answer_text(body):
+    try:
+        data = json.loads(body.decode("utf-8"))
+        return str(
+            data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, IndexError):
+        return ""
+
+
+def needs_complete_list(question, body):
+    markers = ("主要", "有哪些", "列举", "分别", "包括", "which", "list", "main")
+    if not any(marker in question.casefold() for marker in markers):
+        return False
+    content = answer_text(body)
+    numbered = re.findall(r"(?m)^\s*\d+[.、]\s*", content)
+    return len(numbered) < 4
+
+
 def normalize_answer(body, references=None):
     """Remove rigid step labels even when the upstream model ignores style rules."""
     chinese_numbers = {
@@ -238,7 +251,10 @@ def normalize_answer(body, references=None):
     }
     try:
         data = json.loads(body.decode("utf-8"))
-        upstream_citations = data.get("citations") or []
+        # Upstream RAG citations are frequently broad topical matches rather
+        # than claim-level evidence. Do not expose their numbering as if it
+        # had been verified against the answer.
+        data.pop("citations", None)
         for choice in data.get("choices", []):
             message = choice.get("message") or {}
             content = message.get("content")
@@ -257,34 +273,10 @@ def normalize_answer(body, references=None):
                 content,
             )
             content = re.sub(r"\n{3,}", "\n\n", content).strip()
-            if upstream_citations and "证据来源（模型检索）" not in content:
-                evidence = ["证据来源（模型检索）："]
-                for position, item in enumerate(upstream_citations, 1):
-                    if not isinstance(item, dict):
-                        continue
-                    index = item.get("index", position)
-                    title = str(item.get("title") or "未提供题名").strip()
-                    journal = str(item.get("journal") or "").strip()
-                    year = str(item.get("year") or "").strip()
-                    doi = str(item.get("doi") or "").strip()
-                    pmid = str(item.get("pmid") or "").strip()
-                    url = str(item.get("url") or "").strip()
-                    details = [value for value in (journal, year) if value]
-                    identifiers = []
-                    if doi:
-                        identifiers.append(f"DOI: {doi}")
-                    if pmid:
-                        identifiers.append(f"PMID: {pmid}")
-                    if url:
-                        identifiers.append(url)
-                    suffix = ". ".join(details + identifiers)
-                    evidence.append(
-                        f"[{index}] {title}" + (f". {suffix}" if suffix else "")
-                    )
-                if len(evidence) > 1:
-                    content += "\n\n" + "\n".join(evidence)
-            if references and "PubMed补充文献（实时检索）" not in content:
-                bibliography = ["PubMed补充文献（实时检索）："]
+            content = re.sub(r"\[(?:P|R)?\d+\]", "", content)
+            content = re.sub(r" {2,}", " ", content)
+            if references and "相关PubMed文献（实时检索，供核验）" not in content:
+                bibliography = ["相关PubMed文献（实时检索，供核验）："]
                 for index, item in enumerate(references, 1):
                     bibliography.append(
                         f"[P{index}] {item['title']}. {item['journal']} "
@@ -555,12 +547,14 @@ class handler(BaseHTTPRequestHandler):
                                 "若被问到模型使用哪版基因组，必须明确回答：模型权重未绑定单一"
                                 "基因组组装版本；涉及具体分析时应引用实际采用的 Assembly accession。"
                                 "只陈述有把握的内容；没有可靠来源时不生成具体文献或数据库编号。"
-                                "对于‘主要有哪些’‘列举’等问题，应完整列出4至8个有依据的主要条目，"
-                                "每项用1.、2.、3.编号并简述对象、症状或功能，不要只展开第1项。"
+                                "对于‘主要有哪些’‘列举’等问题，直接完整列出4至8个有依据的主要"
+                                "条目，不要先给总清单再只展开第1项。每项必须用1.、2.、3.编号，"
+                                "每项控制在1至2句话并保持相近的详细程度。"
                                 "回答果树病害问题时，先列侵染性病害；冷害、日灼、裂果、缺素等"
                                 "属于生理障碍，必须另设‘生理障碍’说明，不得混作病害。"
-                                "若提供了实时PubMed题录，应在对应陈述后标注[P1]，并在末尾列出"
-                                "PubMed补充文献；题名只能证明研究主题，不能据此虚构具体实验结论。"
+                                "不要在正文中插入[1]、[P1]等引文编号。实时PubMed题录由系统在"
+                                "回答后单独展示，仅作为相关文献供进一步核验；题名不能证明正文"
+                                "中的每个具体结论，不能据此虚构实验结果。"
                                 + ("\n\n" + retrieved_literature if retrieved_literature else "")
                             ),
                         },
@@ -570,8 +564,8 @@ class handler(BaseHTTPRequestHandler):
                         float(request_data.get("temperature", 0.2)), 0.2
                     ),
                     "max_tokens": min(
-                        max(int(request_data.get("max_tokens", 1024)), 64),
-                        1024,
+                        max(int(request_data.get("max_tokens", 1536)), 64),
+                        1536,
                     ),
                     "stream": False,
                 }
@@ -600,12 +594,49 @@ class handler(BaseHTTPRequestHandler):
                 context=insecure_ssl_context,
                 timeout=180,
             ) as upstream:
-                response_body = normalize_answer(upstream.read(), pubmed_references)
+                raw_body = upstream.read()
+                upstream_status = upstream.status
                 content_type = upstream.headers.get(
                     "Content-Type",
                     "application/json; charset=utf-8",
                 )
-                self.send_body(upstream.status, response_body, content_type)
+
+            if needs_complete_list(last_user_text, raw_body):
+                retry_data = json.loads(payload.decode("utf-8"))
+                retry_data["messages"].extend([
+                    {
+                        "role": "assistant",
+                        "content": answer_text(raw_body),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一个回答不完整。请重新回答本轮问题：不要重复总述，"
+                            "直接用1.至6.完整列出六个主要条目，每项1至2句话；"
+                            "不得只展开第一项，不要在正文中插入引文编号。"
+                        ),
+                    },
+                ])
+                retry_request = urllib.request.Request(
+                    endpoint,
+                    data=encode_json(retry_data),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(
+                    retry_request,
+                    context=insecure_ssl_context,
+                    timeout=180,
+                ) as upstream:
+                    raw_body = upstream.read()
+                    upstream_status = upstream.status
+                    content_type = upstream.headers.get(
+                        "Content-Type",
+                        "application/json; charset=utf-8",
+                    )
+
+            response_body = normalize_answer(raw_body, pubmed_references)
+            self.send_body(upstream_status, response_body, content_type)
 
         except urllib.error.HTTPError as error:
             body = error.read()
