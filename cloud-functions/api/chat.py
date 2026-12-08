@@ -266,14 +266,17 @@ def answer_quality_issues(question, body):
     if without_citations and without_citations[-1] not in "。！？；.!?）)]】”’\"'":
         issues.append("unfinished_sentence")
     compact_length = len(re.sub(r"\s+", "", without_citations))
+    item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*", content))
     if is_list_question(question):
-        item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*", content))
         if item_count < 4:
             issues.append("too_few_items")
         if compact_length < 360:
             issues.append("too_short")
-    elif compact_length < 180:
-        issues.append("too_short")
+    else:
+        if 0 < item_count < 3:
+            issues.append("incomplete_enumeration")
+        if compact_length < 180:
+            issues.append("too_short")
     return issues
 
 
@@ -292,7 +295,8 @@ def repair_instruction(question, issues):
         )
     return common + (
         "采用学术问答风格，用2至4个连贯段落说明定义、来源或结构、主要性质及"
-        "生物学意义，全文约250至500个中文字符；最后一句必须完整结束。仅在实时"
+        "生物学意义，全文约250至500个中文字符；不要使用1.、2.等编号列表，最后"
+        "一句必须完整结束。仅在实时"
         "PubMed题录直接支持陈述时使用[1]、[2]格式标注。"
     )
 
@@ -635,6 +639,8 @@ class handler(BaseHTTPRequestHandler):
                                 "只陈述有把握的内容；没有可靠来源时不生成具体文献或数据库编号。"
                                 "回答采用学术问答风格：先用一个完整段落概括核心结论，再展开"
                                 "必要的机制、症状、影响或应用信息，避免只有一句话的简略回答。"
+                                "‘是什么’‘属于什么’等概念解释题使用2至4个连贯段落，不要添加"
+                                "只有第1项的编号列表，也不要为了拉长篇幅罗列无关功效。"
                                 "对于‘主要有哪些’‘列举’等问题，完整列出4至8个有依据的主要条目，"
                                 "不要先给总清单再只展开第1项。每项必须用1.、2.、3.编号，每项写"
                                 "2至3句话并保持相近的详细程度；全文通常不少于500个中文字符。"
@@ -689,8 +695,15 @@ class handler(BaseHTTPRequestHandler):
                     "application/json; charset=utf-8",
                 )
 
-            quality_issues = answer_quality_issues(last_user_text, raw_body)
-            if quality_issues:
+            # Validate the generated answer, not merely the request. A first
+            # rewrite can still inherit the same structural defect, so check
+            # the rewritten result once more before returning it.
+            for _rewrite_attempt in range(2):
+                quality_issues = answer_quality_issues(
+                    last_user_text, raw_body
+                )
+                if not quality_issues:
+                    break
                 retry_data = json.loads(payload.decode("utf-8"))
                 retry_data["messages"].extend([
                     {
