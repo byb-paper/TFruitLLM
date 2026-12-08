@@ -176,6 +176,11 @@ def retrieve_pubmed(question, limit=6):
             r"cephaleuros|malformation|resistance",
             re.I,
         )
+        non_plant_disease = re.compile(
+            r"hepatitis|anti-viral|antiviral|infectious diseases|human|patient|"
+            r"carcinoma|cancer|tumou?r|extract.*activity",
+            re.I,
+        )
         matched_species = match_genome_resources(question.casefold())
         species_title_markers = []
         if matched_species:
@@ -191,6 +196,8 @@ def retrieve_pubmed(question, limit=6):
             if not title:
                 continue
             if disease_question and not disease_title.search(title):
+                continue
+            if disease_question and non_plant_disease.search(title):
                 continue
             if disease_question and not any(
                 marker in title.casefold() for marker in species_title_markers
@@ -218,7 +225,7 @@ def literature_context(references):
     lines = ["以下是实时检索到的PubMed题录。只能引用这些题录，不得创造其他文献："]
     for index, item in enumerate(references, 1):
         lines.append(
-            f"[P{index}] {item['title']}. {item['journal']} ({item['year']}). "
+            f"[{index}] {item['title']}. {item['journal']} ({item['year']}). "
             f"PMID {item['pmid']}; {item['url']}"
         )
     return "\n".join(lines)
@@ -273,13 +280,20 @@ def normalize_answer(body, references=None):
                 content,
             )
             content = re.sub(r"\n{3,}", "\n\n", content).strip()
-            content = re.sub(r"\[(?:P|R)?\d+\]", "", content)
+            content = re.sub(r"\[(?:P|R)\d+\]", "", content)
+            reference_count = len(references or [])
+            content = re.sub(
+                r"\[(\d+)\]",
+                lambda match: match.group(0)
+                if 1 <= int(match.group(1)) <= reference_count else "",
+                content,
+            )
             content = re.sub(r" {2,}", " ", content)
             if references and "相关PubMed文献（实时检索，供核验）" not in content:
                 bibliography = ["相关PubMed文献（实时检索，供核验）："]
                 for index, item in enumerate(references, 1):
                     bibliography.append(
-                        f"[P{index}] {item['title']}. {item['journal']} "
+                        f"[{index}] {item['title']}. {item['journal']} "
                         f"({item['year']}). PMID: {item['pmid']}. {item['url']}"
                     )
                 content += "\n\n" + "\n".join(bibliography)
@@ -547,14 +561,16 @@ class handler(BaseHTTPRequestHandler):
                                 "若被问到模型使用哪版基因组，必须明确回答：模型权重未绑定单一"
                                 "基因组组装版本；涉及具体分析时应引用实际采用的 Assembly accession。"
                                 "只陈述有把握的内容；没有可靠来源时不生成具体文献或数据库编号。"
-                                "对于‘主要有哪些’‘列举’等问题，直接完整列出4至8个有依据的主要"
-                                "条目，不要先给总清单再只展开第1项。每项必须用1.、2.、3.编号，"
-                                "每项控制在1至2句话并保持相近的详细程度。"
+                                "回答采用学术问答风格：先用一个完整段落概括核心结论，再展开"
+                                "必要的机制、症状、影响或应用信息，避免只有一句话的简略回答。"
+                                "对于‘主要有哪些’‘列举’等问题，完整列出4至8个有依据的主要条目，"
+                                "不要先给总清单再只展开第1项。每项必须用1.、2.、3.编号，每项写"
+                                "2至3句话并保持相近的详细程度；全文通常不少于500个中文字符。"
                                 "回答果树病害问题时，先列侵染性病害；冷害、日灼、裂果、缺素等"
                                 "属于生理障碍，必须另设‘生理障碍’说明，不得混作病害。"
-                                "不要在正文中插入[1]、[P1]等引文编号。实时PubMed题录由系统在"
-                                "回答后单独展示，仅作为相关文献供进一步核验；题名不能证明正文"
-                                "中的每个具体结论，不能据此虚构实验结果。"
+                                "若实时PubMed题录与某项陈述直接相关，可在该句末尾按题录顺序"
+                                "标注[1]、[2]；不得使用[P1]格式，不得标注不存在的编号。题录由"
+                                "系统在回答后折叠展示，仅用于进一步核验，不能据此虚构实验结果。"
                                 + ("\n\n" + retrieved_literature if retrieved_literature else "")
                             ),
                         },
@@ -564,8 +580,8 @@ class handler(BaseHTTPRequestHandler):
                         float(request_data.get("temperature", 0.2)), 0.2
                     ),
                     "max_tokens": min(
-                        max(int(request_data.get("max_tokens", 1536)), 64),
-                        1536,
+                        max(int(request_data.get("max_tokens", 2048)), 1536),
+                        2048,
                     ),
                     "stream": False,
                 }
@@ -612,8 +628,9 @@ class handler(BaseHTTPRequestHandler):
                         "role": "user",
                         "content": (
                             "上一个回答不完整。请重新回答本轮问题：不要重复总述，"
-                            "直接用1.至6.完整列出六个主要条目，每项1至2句话；"
-                            "不得只展开第一项，不要在正文中插入引文编号。"
+                            "先简要概括，再用1.至6.完整列出六个主要条目，每项2至3句话，"
+                            "全文不少于500个中文字符；不得只展开第一项。仅当实时PubMed题录"
+                            "直接支持陈述时，才按顺序使用[1]、[2]格式标注。"
                         ),
                     },
                 ])
