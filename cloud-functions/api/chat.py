@@ -246,6 +246,26 @@ def is_list_question(question):
     return any(marker in question.casefold() for marker in markers)
 
 
+def is_yes_no_question(question):
+    lowered = question.casefold().strip()
+    return bool(
+        re.search(r"(?:吗|么)[？?]?$", lowered)
+        or any(marker in lowered for marker in (
+            "是否", "有没有", "能否", "可否", "是不是", "did ",
+            "does ", "do ", "is there", "are there", "can ", "could ",
+        ))
+    )
+
+
+def location_focus_terms(question):
+    locations = (
+        "中国", "海南", "云南", "广东", "广西", "台湾", "香港", "澳门",
+        "东南亚", "泰国", "马来西亚", "印度尼西亚", "菲律宾", "越南",
+        "印度", "澳大利亚", "美国", "非洲", "亚洲", "欧洲",
+    )
+    return [location for location in locations if location in question]
+
+
 def response_finish_reason(body):
     try:
         data = json.loads(body.decode("utf-8"))
@@ -267,6 +287,22 @@ def answer_quality_issues(question, body):
         issues.append("unfinished_sentence")
     compact_length = len(re.sub(r"\s+", "", without_citations))
     item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*", content))
+    first_paragraph = re.split(r"\n\s*\n", without_citations, maxsplit=1)[0]
+    focus_locations = location_focus_terms(question)
+    if any(location not in without_citations for location in focus_locations):
+        issues.append("missing_location_focus")
+    if is_yes_no_question(question):
+        direct_markers = (
+            "有", "没有", "是", "不是", "可以", "不能", "存在", "尚未",
+            "目前", "已经", "尚无", "yes", "no", "there is", "there are",
+        )
+        location_is_direct = not focus_locations or any(
+            location in first_paragraph for location in focus_locations
+        )
+        if not location_is_direct or not any(
+            marker in first_paragraph.casefold() for marker in direct_markers
+        ):
+            issues.append("missing_direct_answer")
     if is_list_question(question):
         if item_count < 4:
             issues.append("too_few_items")
@@ -286,6 +322,12 @@ def repair_instruction(question, issues):
         "上一版回答存在质量问题（" + ", ".join(issues) + "）。请丢弃上一版，"
         "从头完整重写，只回答原问题，不要解释修订过程，不要重复用户问题。"
     )
+    if "missing_direct_answer" in issues or "missing_location_focus" in issues:
+        common += (
+            "这是判断或地域焦点问题。第一句话必须直接给出‘有／没有／目前可以／"
+            "尚无’等明确结论，并原样包含问题中的地点；随后再说明地区、规模、条件"
+            "和限制，不能用物种定义或一般科普替代答案。"
+        )
     if is_list_question(question):
         return common + (
             "先用一段话概括，再用1.至6.列出六个主要条目；每项写2至3句话，"
@@ -661,6 +703,9 @@ class handler(BaseHTTPRequestHandler):
                                 "必要的机制、症状、影响或应用信息，避免只有一句话的简略回答。"
                                 "‘是什么’‘属于什么’等概念解释题使用2至4个连贯段落，不要添加"
                                 "只有第1项的编号列表，也不要为了拉长篇幅罗列无关功效。"
+                                "‘有吗’‘是否’‘能否’等判断题必须在第一句话直接回答有、没有、"
+                                "可以或尚无，并保留用户提到的国家或地区；随后再解释条件和限制，"
+                                "不得用物种定义或一般背景知识代替直接结论。"
                                 "对于‘主要有哪些’‘列举’等问题，完整列出4至8个有依据的主要条目，"
                                 "不要先给总清单再只展开第1项。每项必须用1.、2.、3.编号，每项写"
                                 "2至3句话并保持相近的详细程度；全文通常不少于500个中文字符。"
