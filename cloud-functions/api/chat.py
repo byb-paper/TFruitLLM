@@ -224,7 +224,7 @@ def literature_context(references):
     lines = ["以下是实时检索到的PubMed题录。只能引用这些题录，不得创造其他文献："]
     for index, item in enumerate(references, 1):
         lines.append(
-            f"[R{index}] {item['title']}. {item['journal']} ({item['year']}). "
+            f"[P{index}] {item['title']}. {item['journal']} ({item['year']}). "
             f"PMID {item['pmid']}; {item['url']}"
         )
     return "\n".join(lines)
@@ -238,6 +238,7 @@ def normalize_answer(body, references=None):
     }
     try:
         data = json.loads(body.decode("utf-8"))
+        upstream_citations = data.get("citations") or []
         for choice in data.get("choices", []):
             message = choice.get("message") or {}
             content = message.get("content")
@@ -256,11 +257,37 @@ def normalize_answer(body, references=None):
                 content,
             )
             content = re.sub(r"\n{3,}", "\n\n", content).strip()
-            if references and not re.search(r"参考文献|references", content, re.I):
-                bibliography = ["参考文献（PubMed实时检索）："]
+            if upstream_citations and "证据来源（模型检索）" not in content:
+                evidence = ["证据来源（模型检索）："]
+                for position, item in enumerate(upstream_citations, 1):
+                    if not isinstance(item, dict):
+                        continue
+                    index = item.get("index", position)
+                    title = str(item.get("title") or "未提供题名").strip()
+                    journal = str(item.get("journal") or "").strip()
+                    year = str(item.get("year") or "").strip()
+                    doi = str(item.get("doi") or "").strip()
+                    pmid = str(item.get("pmid") or "").strip()
+                    url = str(item.get("url") or "").strip()
+                    details = [value for value in (journal, year) if value]
+                    identifiers = []
+                    if doi:
+                        identifiers.append(f"DOI: {doi}")
+                    if pmid:
+                        identifiers.append(f"PMID: {pmid}")
+                    if url:
+                        identifiers.append(url)
+                    suffix = ". ".join(details + identifiers)
+                    evidence.append(
+                        f"[{index}] {title}" + (f". {suffix}" if suffix else "")
+                    )
+                if len(evidence) > 1:
+                    content += "\n\n" + "\n".join(evidence)
+            if references and "PubMed补充文献（实时检索）" not in content:
+                bibliography = ["PubMed补充文献（实时检索）："]
                 for index, item in enumerate(references, 1):
                     bibliography.append(
-                        f"{index}. {item['title']}. {item['journal']} "
+                        f"[P{index}] {item['title']}. {item['journal']} "
                         f"({item['year']}). PMID: {item['pmid']}. {item['url']}"
                     )
                 content += "\n\n" + "\n".join(bibliography)
@@ -530,8 +557,10 @@ class handler(BaseHTTPRequestHandler):
                                 "只陈述有把握的内容；没有可靠来源时不生成具体文献或数据库编号。"
                                 "对于‘主要有哪些’‘列举’等问题，应完整列出4至8个有依据的主要条目，"
                                 "每项用1.、2.、3.编号并简述对象、症状或功能，不要只展开第1项。"
-                                "若提供了实时PubMed题录，应在对应陈述后标注[R1]，并在末尾列出"
-                                "参考文献；题名只能证明研究主题，不能据此虚构具体实验结论。"
+                                "回答果树病害问题时，先列侵染性病害；冷害、日灼、裂果、缺素等"
+                                "属于生理障碍，必须另设‘生理障碍’说明，不得混作病害。"
+                                "若提供了实时PubMed题录，应在对应陈述后标注[P1]，并在末尾列出"
+                                "PubMed补充文献；题名只能证明研究主题，不能据此虚构具体实验结论。"
                                 + ("\n\n" + retrieved_literature if retrieved_literature else "")
                             ),
                         },
