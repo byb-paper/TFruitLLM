@@ -302,8 +302,27 @@ def repair_instruction(question, issues):
 
 
 def needs_continuation(body):
-    """Continue only a response explicitly stopped by its token limit."""
-    return response_finish_reason(body).casefold() == "length"
+    """Continue on a token stop or a false EOS in the middle of a sentence."""
+    if response_finish_reason(body).casefold() == "length":
+        return True
+    content = re.sub(
+        r"\[(?:P|R)?\d+\]\s*$", "", answer_text(body).strip()
+    ).rstrip()
+    return bool(content) and content[-1] not in "。！？；.!?）)]】”’\"'"
+
+
+def trim_incomplete_tail(content):
+    """Last-resort guarantee: never expose a visibly truncated final clause."""
+    value = str(content).rstrip()
+    if not value or value[-1] in "。！？；.!?）)]】”’\"'":
+        return value
+    terminal_positions = [value.rfind(mark) for mark in "。！？.!?"]
+    last_terminal = max(terminal_positions)
+    # Preserve the substantive answer only when a complete sentence exists;
+    # otherwise leave it for upstream repair rather than returning nothing.
+    if last_terminal >= max(40, len(value) // 3):
+        return value[:last_terminal + 1].rstrip()
+    return value
 
 
 def merge_completions(first_body, continuation_body):
@@ -356,6 +375,7 @@ def normalize_answer(body, references=None):
                 content,
             )
             content = re.sub(r"\n{3,}", "\n\n", content).strip()
+            content = trim_incomplete_tail(content)
             content = re.sub(r"\[(?:P|R)\d+\]", "", content)
             reference_count = len(references or [])
             content = re.sub(
@@ -736,8 +756,8 @@ class handler(BaseHTTPRequestHandler):
                     )
 
             # A rewrite handles semantic or formatting defects. Continuation
-            # is reserved for an explicit token-limit stop and is bounded to
-            # two attempts to avoid loops.
+            # then repairs either an explicit token stop or a false EOS in the
+            # middle of a sentence, bounded to two attempts to avoid loops.
             for _attempt in range(2):
                 if not needs_continuation(raw_body):
                     break
@@ -750,7 +770,7 @@ class handler(BaseHTTPRequestHandler):
                     {
                         "role": "user",
                         "content": (
-                            "上一回答因长度限制中断。只从被截断的位置继续完成，"
+                            "上一回答在句子中途停止。只从被截断的位置继续完成，"
                             "不要重写或重复已经出现的内容；完成剩余条目或段落，"
                             "并以完整句子结束。"
                         ),
