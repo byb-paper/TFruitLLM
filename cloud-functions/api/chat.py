@@ -241,13 +241,85 @@ def answer_text(body):
         return ""
 
 
-def needs_complete_list(question, body):
+def is_list_question(question):
     markers = ("主要", "有哪些", "列举", "分别", "包括", "which", "list", "main")
-    if not any(marker in question.casefold() for marker in markers):
-        return False
-    content = answer_text(body)
-    numbered = re.findall(r"(?m)^\s*\d+[.、]\s*", content)
-    return len(numbered) < 4
+    return any(marker in question.casefold() for marker in markers)
+
+
+def response_finish_reason(body):
+    try:
+        data = json.loads(body.decode("utf-8"))
+        return str(data.get("choices", [{}])[0].get("finish_reason", ""))
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, IndexError):
+        return ""
+
+
+def answer_quality_issues(question, body):
+    """Apply one consistent quality contract to every generated answer."""
+    content = answer_text(body).strip()
+    if not content:
+        return ["empty"]
+    issues = []
+    if response_finish_reason(body).casefold() == "length":
+        issues.append("truncated")
+    without_citations = re.sub(r"\[(?:P|R)?\d+\]", "", content).rstrip()
+    if without_citations and without_citations[-1] not in "。！？；.!?）)]】”’\"'":
+        issues.append("unfinished_sentence")
+    compact_length = len(re.sub(r"\s+", "", without_citations))
+    if is_list_question(question):
+        item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*", content))
+        if item_count < 4:
+            issues.append("too_few_items")
+        if compact_length < 360:
+            issues.append("too_short")
+    elif compact_length < 180:
+        issues.append("too_short")
+    return issues
+
+
+def repair_instruction(question, issues):
+    """Request a complete rewrite tailored to the question type."""
+    common = (
+        "上一版回答存在质量问题（" + ", ".join(issues) + "）。请丢弃上一版，"
+        "从头完整重写，只回答原问题，不要解释修订过程，不要重复用户问题。"
+    )
+    if is_list_question(question):
+        return common + (
+            "先用一段话概括，再用1.至6.列出六个主要条目；每项写2至3句话，"
+            "说明名称、原因或机制、典型表现及影响，全文约500至900个中文字符。"
+            "保证最后一句完整结束，不得只展开第一项。仅在实时PubMed题录直接支持"
+            "陈述时使用[1]、[2]格式标注。"
+        )
+    return common + (
+        "采用学术问答风格，用2至4个连贯段落说明定义、来源或结构、主要性质及"
+        "生物学意义，全文约250至500个中文字符；最后一句必须完整结束。仅在实时"
+        "PubMed题录直接支持陈述时使用[1]、[2]格式标注。"
+    )
+
+
+def needs_continuation(body):
+    """Continue only a response explicitly stopped by its token limit."""
+    return response_finish_reason(body).casefold() == "length"
+
+
+def merge_completions(first_body, continuation_body):
+    """Join a continuation to the original OpenAI-compatible response."""
+    try:
+        first = json.loads(first_body.decode("utf-8"))
+        continuation = json.loads(continuation_body.decode("utf-8"))
+        first_choice = first.get("choices", [{}])[0]
+        next_choice = continuation.get("choices", [{}])[0]
+        first_message = first_choice.get("message") or {}
+        next_message = next_choice.get("message") or {}
+        original = str(first_message.get("content", "")).rstrip()
+        extra = str(next_message.get("content", "")).lstrip()
+        if extra:
+            separator = "" if original and not original.endswith(("。", ".", "！", "？")) else "\n\n"
+            first_message["content"] = original + separator + extra
+        first_choice["finish_reason"] = next_choice.get("finish_reason", "stop")
+        return encode_json(first)
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, IndexError):
+        return first_body
 
 
 def normalize_answer(body, references=None):
@@ -617,7 +689,8 @@ class handler(BaseHTTPRequestHandler):
                     "application/json; charset=utf-8",
                 )
 
-            if needs_complete_list(last_user_text, raw_body):
+            quality_issues = answer_quality_issues(last_user_text, raw_body)
+            if quality_issues:
                 retry_data = json.loads(payload.decode("utf-8"))
                 retry_data["messages"].extend([
                     {
@@ -626,11 +699,8 @@ class handler(BaseHTTPRequestHandler):
                     },
                     {
                         "role": "user",
-                        "content": (
-                            "上一个回答不完整。请重新回答本轮问题：不要重复总述，"
-                            "先简要概括，再用1.至6.完整列出六个主要条目，每项2至3句话，"
-                            "全文不少于500个中文字符；不得只展开第一项。仅当实时PubMed题录"
-                            "直接支持陈述时，才按顺序使用[1]、[2]格式标注。"
+                        "content": repair_instruction(
+                            last_user_text, quality_issues
                         ),
                     },
                 ])
@@ -651,6 +721,46 @@ class handler(BaseHTTPRequestHandler):
                         "Content-Type",
                         "application/json; charset=utf-8",
                     )
+
+            # A rewrite handles semantic or formatting defects. Continuation
+            # is reserved for an explicit token-limit stop and is bounded to
+            # two attempts to avoid loops.
+            for _attempt in range(2):
+                if not needs_continuation(raw_body):
+                    break
+                continuation_data = json.loads(payload.decode("utf-8"))
+                continuation_data["messages"].extend([
+                    {
+                        "role": "assistant",
+                        "content": answer_text(raw_body),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "上一回答因长度限制中断。只从被截断的位置继续完成，"
+                            "不要重写或重复已经出现的内容；完成剩余条目或段落，"
+                            "并以完整句子结束。"
+                        ),
+                    },
+                ])
+                continuation_request = urllib.request.Request(
+                    endpoint,
+                    data=encode_json(continuation_data),
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(
+                    continuation_request,
+                    context=insecure_ssl_context,
+                    timeout=180,
+                ) as upstream:
+                    continuation_body = upstream.read()
+                    upstream_status = upstream.status
+                    content_type = upstream.headers.get(
+                        "Content-Type",
+                        "application/json; charset=utf-8",
+                    )
+                raw_body = merge_completions(raw_body, continuation_body)
 
             response_body = normalize_answer(raw_body, pubmed_references)
             self.send_body(upstream_status, response_body, content_type)
