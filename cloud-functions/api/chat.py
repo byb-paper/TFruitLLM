@@ -286,7 +286,8 @@ def answer_quality_issues(question, body):
     if without_citations and without_citations[-1] not in "。！？；.!?）)]】”’\"'":
         issues.append("unfinished_sentence")
     compact_length = len(re.sub(r"\s+", "", without_citations))
-    item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*", content))
+    # A bare trailing "2." is a truncation marker, not a completed item.
+    item_count = len(re.findall(r"(?m)^\s*\d+[.、]\s*\S+", content))
     first_paragraph = re.split(r"\n\s*\n", without_citations, maxsplit=1)[0]
     focus_locations = location_focus_terms(question)
     if any(location not in without_citations for location in focus_locations):
@@ -350,12 +351,16 @@ def needs_continuation(body):
     content = re.sub(
         r"\[(?:P|R)?\d+\]\s*$", "", answer_text(body).strip()
     ).rstrip()
+    if re.search(r"(?m)^\s*\d+[.、]\s*$", content):
+        return True
     return bool(content) and content[-1] not in "。！？；.!?）)]】”’\"'"
 
 
 def trim_incomplete_tail(content):
     """Last-resort guarantee: never expose a visibly truncated final clause."""
-    value = str(content).rstrip()
+    value = re.sub(
+        r"(?m)\n\s*\d+[.、]\s*$", "", str(content).rstrip()
+    ).rstrip()
     if not value or value[-1] in "。！？；.!?）)]】”’\"'":
         return value
     terminal_positions = [value.rfind(mark) for mark in "。！？.!?"]
@@ -376,7 +381,10 @@ def merge_completions(first_body, continuation_body):
         next_choice = continuation.get("choices", [{}])[0]
         first_message = first_choice.get("message") or {}
         next_message = next_choice.get("message") or {}
-        original = str(first_message.get("content", "")).rstrip()
+        original = re.sub(
+            r"(?m)\n\s*\d+[.、]\s*$", "",
+            str(first_message.get("content", "")).rstrip(),
+        ).rstrip()
         extra = str(next_message.get("content", "")).lstrip()
         if extra:
             separator = "" if original and not original.endswith(("。", ".", "！", "？")) else "\n\n"
@@ -802,10 +810,28 @@ class handler(BaseHTTPRequestHandler):
 
             # A rewrite handles semantic or formatting defects. Continuation
             # then repairs either an explicit token stop or a false EOS in the
-            # middle of a sentence, bounded to two attempts to avoid loops.
-            for _attempt in range(2):
-                if not needs_continuation(raw_body):
+            # middle of a sentence or an incomplete numbered list. Bound the
+            # repair loop to avoid unbounded upstream calls.
+            for _attempt in range(3):
+                remaining_issues = answer_quality_issues(
+                    last_user_text, raw_body
+                )
+                incomplete_list = is_list_question(last_user_text) and (
+                    "too_few_items" in remaining_issues
+                )
+                if not needs_continuation(raw_body) and not incomplete_list:
                     break
+                if incomplete_list:
+                    continuation_instruction = (
+                        "上一回答的编号列表尚未完成。不要重复已有内容，直接从下一个"
+                        "缺失编号继续，补足到至少六个实质条目；每项2至3句话，并以"
+                        "完整句子结束。"
+                    )
+                else:
+                    continuation_instruction = (
+                        "上一回答在句子中途停止。只从被截断的位置继续完成，不要重写"
+                        "或重复已经出现的内容；完成剩余段落，并以完整句子结束。"
+                    )
                 continuation_data = json.loads(payload.decode("utf-8"))
                 continuation_data["messages"].extend([
                     {
@@ -814,11 +840,7 @@ class handler(BaseHTTPRequestHandler):
                     },
                     {
                         "role": "user",
-                        "content": (
-                            "上一回答在句子中途停止。只从被截断的位置继续完成，"
-                            "不要重写或重复已经出现的内容；完成剩余条目或段落，"
-                            "并以完整句子结束。"
-                        ),
+                        "content": continuation_instruction,
                     },
                 ])
                 continuation_request = urllib.request.Request(
