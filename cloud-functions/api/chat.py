@@ -266,6 +266,20 @@ def location_focus_terms(question):
     return [location for location in locations if location in question]
 
 
+def requested_language(question):
+    cjk_count = len(re.findall(r"[\u3400-\u9fff]", question))
+    latin_count = len(re.findall(r"[A-Za-z]", question))
+    return "zh" if cjk_count >= max(1, latin_count // 3) else "en"
+
+
+def answer_uses_wrong_language(question, content):
+    cjk_count = len(re.findall(r"[\u3400-\u9fff]", content))
+    latin_count = len(re.findall(r"[A-Za-z]", content))
+    if requested_language(question) == "en":
+        return cjk_count > max(4, latin_count // 12)
+    return cjk_count < max(12, latin_count // 8)
+
+
 def response_finish_reason(body):
     try:
         data = json.loads(body.decode("utf-8"))
@@ -280,6 +294,8 @@ def answer_quality_issues(question, body):
     if not content:
         return ["empty"]
     issues = []
+    if answer_uses_wrong_language(question, content):
+        issues.append("wrong_language")
     if response_finish_reason(body).casefold() == "length":
         issues.append("truncated")
     without_citations = re.sub(r"\[(?:P|R)?\d+\]", "", content).rstrip()
@@ -323,6 +339,12 @@ def repair_instruction(question, issues):
         "上一版回答存在质量问题（" + ", ".join(issues) + "）。请丢弃上一版，"
         "从头完整重写，只回答原问题，不要解释修订过程，不要重复用户问题。"
     )
+    if requested_language(question) == "en":
+        common += (
+            "Answer entirely in English. Do not use Chinese sentences or Chinese headings. "
+        )
+    else:
+        common += "本轮必须仅使用中文回答，专业拉丁学名和英文缩写除外。"
     if "missing_direct_answer" in issues or "missing_location_focus" in issues:
         common += (
             "这是判断或地域焦点问题。第一句话必须直接给出‘有／没有／目前可以／"
@@ -722,6 +744,11 @@ class handler(BaseHTTPRequestHandler):
                                 "若实时PubMed题录与某项陈述直接相关，可在该句末尾按题录顺序"
                                 "标注[1]、[2]；不得使用[P1]格式，不得标注不存在的编号。题录由"
                                 "系统在回答后折叠展示，仅用于进一步核验，不能据此虚构实验结果。"
+                                + (
+                                    "This turn must be answered entirely in English. Do not use Chinese headings or sentences."
+                                    if requested_language(last_user_text) == "en"
+                                    else "本轮必须使用中文回答，专业拉丁学名和通用英文缩写除外。"
+                                )
                                 + ("\n\n" + retrieved_literature if retrieved_literature else "")
                             ),
                         },

@@ -5,12 +5,16 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="TropicalfruitLLM v1.0 research assistant for tropical fruit biology, genomics and breeding.">
   <title>TropicalfruitLLM v1.0 — Research Assistant</title>
-  <link rel="stylesheet" href="portal-v18.css?v=2">
+  <link rel="stylesheet" href="portal-v18.css?v=4">
 </head>
 <body class="chat-app">
   <aside class="chat-sidebar" id="chatSidebar">
     <a class="sidebar-brand" href="index.html"><img src="assets/tropifruit-logo-fruit-canopy.png" alt=""><span><strong>TropicalfruitLLM</strong><small>RESEARCH ASSISTANT</small></span></a>
     <button class="new-chat" id="newChat" type="button"><span>＋</span> New chat</button>
+    <section class="project-manager" aria-label="Projects">
+      <div class="project-heading"><span id="projectHeading">Projects</span><button id="addProject" type="button" aria-label="Create project">＋</button></div>
+      <div class="project-list" id="projectList"></div>
+    </section>
     <div class="history-heading"><span>History</span><small>Saved on this device</small></div>
     <nav class="history-list" id="historyList" aria-label="Chat history"><p class="empty-history">No conversations yet</p></nav>
     <div class="sidebar-footer">
@@ -18,6 +22,13 @@
       <a href="https://www.ncbi.nlm.nih.gov/datasets/genome/" target="_blank" rel="noopener noreferrer"><span>NCBI Datasets</span><small>External repository</small></a>
     </div>
   </aside>
+
+  <dialog class="manager-dialog" id="projectDialog">
+    <form id="projectForm" method="dialog"><h2 id="projectDialogTitle">Create project</h2><label for="projectName" id="projectNameLabel">Project name</label><input id="projectName" maxlength="48" required><p class="dialog-error" id="projectError" hidden></p><div><button type="button" id="projectCancel">Cancel</button><button type="submit" class="primary">Create</button></div></form>
+  </dialog>
+  <dialog class="manager-dialog" id="confirmDialog">
+    <div><h2 id="confirmTitle">Confirm action</h2><p id="confirmMessage"></p><div><button type="button" id="confirmCancel">Cancel</button><button type="button" class="danger" id="confirmAccept">Delete</button></div></div>
+  </dialog>
 
   <main class="chat-workspace">
     <header class="chat-topbar"><button id="sidebarToggle" type="button" aria-label="Toggle sidebar">☰</button><div><strong>TropicalfruitLLM v1.0</strong><span>Evidence-grounded tropical fruit research</span></div><nav><a href="#assistant" data-view-link="assistant">Assistant</a><a href="#resources" data-view-link="resources">Resources</a><div class="language-switch" role="group" aria-label="Language"><button type="button" data-lang="en">EN</button><button type="button" data-lang="zh">中文</button></div></nav></header>
@@ -50,6 +61,6 @@
     </section>
     <footer class="site-copyright" role="contentinfo">Copyright © 2026-2031 State Key Laboratory of Tropical Crop Breeding, Tropical Crops Genetic Resources Institute, Chinese Academy of Tropical Agricultural Sciences. All rights reserved.</footer>
   </main>
-  <script src="portal-v23.js?v=4"></script>
+  <script src="portal-v23.js?v=7"></script>
 </body>
 </html>
