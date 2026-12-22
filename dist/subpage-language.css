@@ -1,0 +1,5 @@
+.subpage-actions{display:flex;align-items:center;gap:12px}
+.simple-header .language-switch{display:flex;align-items:center;padding:2px;border:1px solid #cad5ce;border-radius:9px;background:#fff}
+.simple-header .language-switch button{min-width:38px;padding:5px 7px;border:0;border-radius:6px;background:transparent;color:#5f6c65;font-size:12px;font-weight:700;cursor:pointer}
+.simple-header .language-switch button.active{background:var(--ink);color:#fff}
+@media(max-width:620px){.subpage-actions{gap:6px}.simple-header .language-switch button{min-width:32px;padding:5px}.back-link{padding:9px 10px}}
